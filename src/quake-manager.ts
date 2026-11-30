@@ -3,12 +3,14 @@ import GLib from 'gi://GLib';
 import GioUnix from 'gi://GioUnix';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 import {gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {
     computeQuakeRect,
     getPointerMonitorIndex,
+    getWorkAreaForMonitor,
     isValidRect,
     percentFromRect,
     sanitizeMonitorIndex,
@@ -23,6 +25,7 @@ const PERSISTENT_PERCENT = new Map<string, number>();
 const PERSISTENT_MONITOR = new Map<string, number>();
 
 const ANIM_MS = 180;
+const SLIDE_FRAME_MS = 16;
 const CLAIM_TIMEOUT_MS = 8000;
 const FIRST_FRAME_FALLBACK_MS = 750;
 
@@ -30,6 +33,8 @@ interface PendingClaim {
     entryId: string;
     appId: string;
     timeoutId: number;
+    checkId: number;
+    candidates: Set<Meta.Window>;
 }
 
 interface FirstFrameWatch {
@@ -37,10 +42,20 @@ interface FirstFrameWatch {
     fallbackId: number;
 }
 
-/** Shell 49+: unmaximize with no flags argument. */
+/** Mutter changed the unmaximize API in GNOME Shell 49. */
 function unmaximizeWindow(win: Meta.Window): void {
-    if (win.get_maximize_flags() !== 0)
-        win.unmaximize();
+    if (typeof win.get_maximize_flags === 'function') {
+        if (win.get_maximize_flags() !== 0)
+            win.unmaximize();
+        return;
+    }
+
+    const legacy = win as Meta.Window & {
+        get_maximized(): Meta.MaximizeFlags;
+        unmaximize(flags: Meta.MaximizeFlags): void;
+    };
+    if (legacy.get_maximized() !== 0)
+        legacy.unmaximize(Meta.MaximizeFlags.BOTH);
 }
 
 export class QuakeManager {
@@ -50,6 +65,7 @@ export class QuakeManager {
     private _lastMonitor = new Map<string, number>();
     private _pending: PendingClaim | null = null;
     private _animating = new Set<string>();
+    private _cancelSlideOut = new Map<string, () => void>();
     private _applyingGeometry = new Set<string>();
     private _sourceIds = new Set<number>();
     private _firstFrameWatches = new Map<string, FirstFrameWatch>();
@@ -168,7 +184,7 @@ export class QuakeManager {
                     _('Quake Anything'),
                     formatMessage(_('Timed out waiting for %s'), entry.appId),
                 );
-                this._pending = null;
+                this._clearPending();
             }
             return GLib.SOURCE_REMOVE;
         });
@@ -176,6 +192,8 @@ export class QuakeManager {
             entryId: entry.id,
             appId: this._normalizeAppId(entry.appId),
             timeoutId,
+            checkId: 0,
+            candidates: new Set(),
         };
 
         try {
@@ -200,28 +218,27 @@ export class QuakeManager {
         if (!pending)
             return;
 
-        this._idleAdd(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            if (!this._pending || this._pending.entryId !== pending.entryId)
-                return GLib.SOURCE_REMOVE;
-            if (!this._isWindowAlive(win))
+        pending.candidates.add(win);
+        if (pending.checkId)
+            return;
+
+        const check = () => {
+            pending.checkId = 0;
+            if (this._pending !== pending)
                 return GLib.SOURCE_REMOVE;
 
-            if (!this._windowMatchesPending(win, pending.appId)) {
-                this._timeoutAdd(GLib.PRIORITY_DEFAULT, 100, () => {
-                    if (!this._pending || this._pending.entryId !== pending.entryId)
-                        return GLib.SOURCE_REMOVE;
-                    if (!this._isWindowAlive(win))
-                        return GLib.SOURCE_REMOVE;
-                    if (this._windowMatchesPending(win, pending.appId))
-                        this._claimWindow(pending.entryId, win);
+            for (const candidate of pending.candidates) {
+                if (this._isWindowAlive(candidate) && this._windowMatchesPending(candidate, pending.appId)) {
+                    this._claimWindow(pending.entryId, candidate);
                     return GLib.SOURCE_REMOVE;
-                });
-                return GLib.SOURCE_REMOVE;
+                }
             }
 
-            this._claimWindow(pending.entryId, win);
+            // Some Wayland windows publish their app ID after the initial commit.
+            pending.checkId = this._timeoutAdd(GLib.PRIORITY_DEFAULT, 100, check);
             return GLib.SOURCE_REMOVE;
-        });
+        };
+        pending.checkId = this._idleAdd(GLib.PRIORITY_DEFAULT_IDLE, check);
     }
 
     private _windowMatchesPending(win: Meta.Window, appId: string): boolean {
@@ -273,13 +290,22 @@ export class QuakeManager {
         }
 
         const place = () => {
-            this._idleAdd(GLib.PRIORITY_DEFAULT_IDLE, () => {
-                if (this._windows.get(entryId) !== win || !this._isWindowAlive(win))
+            const deadline = GLib.get_monotonic_time() + CLAIM_TIMEOUT_MS * 1000;
+            const placeWhenReady = () => {
+                const currentEntry = this._entries.get(entryId);
+                if (!currentEntry || this._windows.get(entryId) !== win || !this._isWindowAlive(win))
                     return GLib.SOURCE_REMOVE;
-                this._applyQuakeGeometry(entryId, win, entry, true);
-                this._show(entryId, win, entry);
+                // An actor can exist before a Wayland client commits its initial size.
+                if (!isValidRect(win.get_frame_rect())) {
+                    if (GLib.get_monotonic_time() < deadline)
+                        this._timeoutAdd(GLib.PRIORITY_DEFAULT, 50, placeWhenReady);
+                    return GLib.SOURCE_REMOVE;
+                }
+                this._applyQuakeGeometry(entryId, win, currentEntry, true);
+                this._show(entryId, win, currentEntry);
                 return GLib.SOURCE_REMOVE;
-            });
+            };
+            this._idleAdd(GLib.PRIORITY_DEFAULT_IDLE, placeWhenReady);
         };
 
         const actor = this._isWindowAlive(win)
@@ -318,8 +344,10 @@ export class QuakeManager {
         win?.disconnectObject(this);
         this._clearFirstFrameWatch(entryId);
 
-        this._animating.delete(entryId);
-        if (win && this._isWindowAlive(win)) {
+        const cancelSlideOut = this._cancelSlideOut.get(entryId);
+        if (cancelSlideOut) {
+            cancelSlideOut();
+        } else if (win && this._isWindowAlive(win)) {
             const actor = win.get_compositor_private() as Clutter.Actor | null;
             if (actor) {
                 actor.remove_all_transitions();
@@ -327,6 +355,7 @@ export class QuakeManager {
             }
         }
 
+        this._animating.delete(entryId);
         this._windows.delete(entryId);
         this._applyingGeometry.delete(entryId);
         if (resetSessionState) {
@@ -521,13 +550,84 @@ export class QuakeManager {
         this._rememberQuakePercent(entryId, win, entry);
 
         const actor = win.get_compositor_private() as Clutter.Actor | null;
-        if (actor) {
-            actor.remove_all_transitions();
-            actor.set_translation(0, 0, 0);
+        if (!actor?.mapped || actor.width <= 0 || actor.height <= 0 || !St.Settings.get().enable_animations) {
+            win.minimize();
+            return;
         }
-        this._animating.delete(entryId);
 
-        win.minimize();
+        const area = getWorkAreaForMonitor(win.get_monitor());
+        const horizontal = entry.side === 'left' || entry.side === 'right';
+        const towardStart = entry.side === 'left' || entry.side === 'top';
+        const edge = horizontal
+            ? area.x + (towardStart ? 0 : area.width)
+            : area.y + (towardStart ? 0 : area.height);
+        const originalOffset = horizontal ? actor.translation_x : actor.translation_y;
+        const originalClip = actor.has_clip ? actor.get_clip() : null;
+        const size = horizontal ? actor.width : actor.height;
+        const position = horizontal ? actor.x : actor.y;
+        const target = towardStart
+            ? Math.min(originalOffset, edge - position - size)
+            : Math.max(originalOffset, edge - position);
+        const setOffset = (offset: number) => {
+            if (horizontal)
+                actor.translation_x = offset;
+            else
+                actor.translation_y = offset;
+            const [x, y, width, height] = originalClip ?? [0, 0, actor.width, actor.height];
+            const start = horizontal ? x : y;
+            const end = start + (horizontal ? width : height);
+            const boundary = horizontal
+                ? edge - actor.x - offset
+                : edge - actor.y - offset;
+            const cut = Math.min(end, Math.max(start, boundary));
+            const clippedStart = towardStart ? cut : start;
+            const clippedSize = towardStart ? end - cut : cut - start;
+            if (horizontal)
+                actor.set_clip(clippedStart, y, clippedSize, height);
+            else
+                actor.set_clip(x, clippedStart, width, clippedSize);
+        };
+
+        let sourceId = 0;
+        const cleanup = (destroyed = false) => {
+            if (!this._cancelSlideOut.delete(entryId))
+                return;
+            this._removeSource(sourceId);
+            this._animating.delete(entryId);
+            if (destroyed)
+                return;
+            actor.disconnect(destroyId);
+            if (horizontal)
+                actor.translation_x = originalOffset;
+            else
+                actor.translation_y = originalOffset;
+            if (originalClip)
+                actor.set_clip(...originalClip);
+            else
+                actor.remove_clip();
+        };
+        const destroyId = actor.connect('destroy', () => cleanup(true));
+        const startTime = GLib.get_monotonic_time();
+        this._animating.add(entryId);
+        this._cancelSlideOut.set(entryId, cleanup);
+        const tick = () => {
+            const progress = Math.min(1, (GLib.get_monotonic_time() - startTime) / (ANIM_MS * 1000));
+            setOffset(originalOffset + (target - originalOffset) * progress ** 3);
+            if (progress < 1) {
+                sourceId = this._timeoutAdd(GLib.PRIORITY_DEFAULT, SLIDE_FRAME_MS, tick);
+            } else {
+                try {
+                    if (!win.minimized) {
+                        Main.wm.skipNextEffect(actor);
+                        win.minimize();
+                    }
+                } finally {
+                    cleanup();
+                }
+            }
+            return GLib.SOURCE_REMOVE;
+        };
+        tick();
     }
 
     private _resolveApp(appId: string): Shell.App | null {
@@ -596,8 +696,10 @@ export class QuakeManager {
     }
 
     private _clearPending(): void {
-        if (this._pending?.timeoutId)
+        if (this._pending) {
             this._removeSource(this._pending.timeoutId);
+            this._removeSource(this._pending.checkId);
+        }
         this._pending = null;
     }
 }
